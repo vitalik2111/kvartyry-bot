@@ -57,6 +57,16 @@ def domria_fetch(url):
     return [{"id": str(i), "_lazy": i} for i in ids]
 
 
+def _domria_page_state(link):
+    """Повна інформація з HTML-сторінки оголошення (всі фото, характеристики)."""
+    r = S.get(link, timeout=30)
+    r.raise_for_status()
+    i = r.text.index("window.__INITIAL_STATE__")
+    start = r.text.index("{", i)
+    state, _ = json.JSONDecoder().raw_decode(r.text[start:])
+    return state["listing"]["data"]["realty"]
+
+
 def domria_details(realty_id):
     r = S.get(f"https://dom.ria.com/realty/data/{realty_id}?lang_id=4", timeout=30)
     r.raise_for_status()
@@ -64,31 +74,84 @@ def domria_details(realty_id):
 
     slug = d.get("beautiful_url", "")
     link = f"https://dom.ria.com/uk/{slug}" if slug else f"https://dom.ria.com/uk/realty-{realty_id}.html"
-    base = re.sub(r"^realty-", "", slug)
-    base = re.sub(r"-\d+\.html$", "", base)
-    photos = sorted((d.get("photos") or {}).values(), key=lambda p: p.get("ordering", 0))
-    photo_urls = [f"https://cdn.riastatic.com/photosnew/dom/photo/{base}__{p['id']}fl.jpg"
-                  for p in photos if p.get("id")]
 
+    full = {}
+    try:
+        full = _domria_page_state(link)
+    except Exception as e:
+        print(f"  {realty_id}: не вдалося прочитати сторінку ({e}), беру скорочені дані")
+
+    # --- фото: зі сторінки всі, інакше 5 з API
+    photo_urls = []
+    for p in sorted(full.get("photos") or [], key=lambda p: p.get("ordering", 0)):
+        bu = p.get("beautifulUrl")
+        if bu:
+            photo_urls.append("https://cdn.riastatic.com/photosnew/" + re.sub(r"\.jpg$", "fl.jpg", bu))
+    if not photo_urls:
+        base = re.sub(r"-\d+\.html$", "", re.sub(r"^realty-", "", slug))
+        for p in sorted((d.get("photos") or {}).values(), key=lambda p: p.get("ordering", 0)):
+            if p.get("id"):
+                photo_urls.append(f"https://cdn.riastatic.com/photosnew/dom/photo/{base}__{p['id']}fl.jpg")
+
+    # --- основне
     price = d.get("priceArr", {}).get("3") or d.get("price")
+    usd = d.get("priceArr", {}).get("1")
     cur = d.get("currency_type_uk") or "грн"
+    price_line = f"🏠 <b>{fmt_price(price)} {html.escape(cur)}/міс</b>"
+    if usd:
+        price_line += f"  (≈ ${html.escape(str(usd))})"
     street = " ".join(x for x in [d.get("street_name_uk") or d.get("street_name"),
                                   str(d.get("building_number_str") or "")] if x).strip()
-    lines = [
-        f"🏠 <b>{fmt_price(price)} {html.escape(cur)}</b>",
+
+    main_chars = {c.get("charId"): c.get("value") for c in
+                  (full.get("mainCharacteristics") or {}).get("chars", [])}
+    year = main_chars.get(443)
+    offer = main_chars.get(1437)  # "Пропозиція Від посередника" / "від власника"
+    if isinstance(offer, str):
+        offer = offer.replace("Пропозиція ", "").strip()
+        offer = offer[:1].upper() + offer[1:]
+
+    header = [
+        price_line,
         join_bits([
             f"{d['rooms_count']} кімн." if d.get("rooms_count") else None,
             f"{num(d.get('total_square_meters'))} м²" if d.get("total_square_meters") else None,
             f"{d['floor']}/{d['floors_count']} поверх" if d.get("floor") and d.get("floors_count") else None,
         ]),
-        join_bits([d.get("city_name_uk") or d.get("city_name"),
-                   d.get("district_name_uk") or d.get("district_name"), street]),
+        "📍 " + (join_bits([d.get("city_name_uk") or d.get("city_name"),
+                           d.get("district_name_uk") or d.get("district_name"), street]) or ""),
+        join_bits([
+            year if isinstance(year, str) else None,
+            f"стіни: {full.get('wall_type_uk')}" if full.get("wall_type_uk") else None,
+        ]),
+        f"👤 {html.escape(offer)}" if isinstance(offer, str) and offer else None,
     ]
+
+    # --- деталі
+    details = []
+    utp = [u.get("label") for u in full.get("utpParams") or [] if u.get("label")]
+    if utp:
+        details.append("⭐ " + join_bits(utp))
+    comfort = [c.get("title") for c in full.get("comfortList") or [] if c.get("title")]
+    for g in full.get("secondaryParams") or []:
+        labels = [it.get("label") for it in g.get("items", []) if it.get("label")]
+        if g.get("groupName", "").startswith("Обладнання"):
+            labels = comfort + [l for l in labels if l not in comfort]
+            comfort = []
+        if labels:
+            details.append(f"<b>{html.escape(g.get('groupName', ''))}:</b> " + html.escape(", ".join(labels)))
+    if comfort:
+        details.append("<b>Зручності:</b> " + html.escape(", ".join(comfort)))
+    pub = d.get("publishing_date")
+    if pub:
+        details.append(f"🕒 Опубліковано: {html.escape(pub[:16])}")
+
     return {
         "source": "DOM.RIA",
         "link": link,
         "photos": photo_urls,
-        "header": [l for l in lines if l],
+        "header": [l for l in header if l and l != "📍 "],
+        "details": details,
         "description": d.get("description_uk") or d.get("description") or "",
         # щойно створене оголошення ще може бути без ціни й фото
         "incomplete": not d.get("price") or not photo_urls,
@@ -111,11 +174,7 @@ def olx_fetch(url):
         raise RuntimeError("OLX: не знайшов дані на сторінці (можливо, сторінку заблоковано)")
     state = json.loads(json.loads(m.group(1)))
     ads = state["listing"]["listing"]["ads"]
-
-    out = []
-    for a in ads:
-        out.append({"id": str(a["id"]), "_olx": a})
-    return out
+    return [{"id": str(a["id"]), "_olx": a} for a in ads]
 
 
 def olx_is_fresh(a):
@@ -124,6 +183,9 @@ def olx_is_fresh(a):
     except Exception:
         return True
     return datetime.now(timezone.utc) - created < timedelta(hours=OLX_MAX_AGE_HOURS)
+
+
+OLX_HEADER_KEYS = {"floor", "total_floors", "total_area", "number_of_rooms_string"}
 
 
 def olx_details(a):
@@ -140,7 +202,7 @@ def olx_details(a):
     floor, floors = pv("floor"), pv("total_floors")
 
     photos = [re.sub(r";s=\d+x\d+", ";s=1280x1280", p) for p in a.get("photos", [])]
-    lines = [
+    header = [
         f"🏠 <b>{html.escape(price)}</b>",
         f"<b>{html.escape(a.get('title', ''))}</b>",
         join_bits([
@@ -148,14 +210,25 @@ def olx_details(a):
             f"{num(pv('total_area'))} м²" if pv("total_area") else None,
             f"{floor}/{floors} поверх" if floor and floors else None,
         ]),
-        join_bits([loc.get("cityName"), loc.get("districtName")]),
+        "📍 " + (join_bits([loc.get("cityName"), loc.get("districtName")]) or ""),
         "👤 Бізнес / ріелтор" if a.get("isBusiness") else "👤 Приватна особа",
     ]
+    details = []
+    for p in a.get("params", []):
+        if p.get("key") in OLX_HEADER_KEYS or not p.get("value"):
+            continue
+        details.append(f"<b>{html.escape(p.get('name', ''))}:</b> {html.escape(str(p['value']))}")
+    try:
+        created = datetime.fromisoformat(a["createdTime"]).strftime("%Y-%m-%d %H:%M")
+        details.append(f"🕒 Опубліковано: {created}")
+    except Exception:
+        pass
     return {
         "source": "OLX",
         "link": a.get("url"),
         "photos": photos,
-        "header": [l for l in lines if l],
+        "header": [l for l in header if l and l != "📍 "],
+        "details": details,
         "description": a.get("description") or "",
     }
 
@@ -182,16 +255,45 @@ def join_bits(bits):
     return " · ".join(bits) if bits else None
 
 
-def build_caption(item, limit=1024):
+def _clean_desc(text):
+    text = re.sub(r"<br\s*/?>", "\n", text or "")
+    text = re.sub(r"<[^>]+>", "", text)
+    text = re.sub(r"[ \t]+\n", "\n", text)
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+
+def _cut(text, limit):
+    if len(text) <= limit:
+        return text
+    return text[: limit - 1].rsplit(" ", 1)[0] + "…"
+
+
+def build_messages(item):
+    """Повертає (підпис до фото ≤1024, додаткове повідомлення ≤4096 або None)."""
     head = "\n".join(item["header"])
-    tail = f'\n\n🔗 <a href="{html.escape(item["link"])}">Відкрити на {item["source"]}</a>'
-    desc = re.sub(r"\s+\n", "\n", item["description"]).strip()
-    room = limit - len(head) - len(tail) - 10
-    if desc and room > 80:
-        if len(desc) > room:
-            desc = desc[: room - 1].rsplit(" ", 1)[0] + "…"
-        return f"{head}\n\n{html.escape(desc)}{tail}"[:4096]
-    return head + tail
+    link = f'🔗 <a href="{html.escape(item["link"])}">Відкрити на {item["source"]}</a>'
+    details = "\n".join(item.get("details") or [])
+    desc = _clean_desc(item.get("description"))
+
+    full = "\n\n".join(x for x in [head, details, html.escape(desc), link] if x)
+    if len(full) <= 1024:
+        return full, None
+
+    # підпис: головне + деталі, якщо влазять; решта — окремим повідомленням-відповіддю
+    caption = "\n\n".join(x for x in [head, details, link] if x)
+    extra_parts = []
+    if len(caption) > 1024:
+        caption = "\n\n".join([head, link])
+        extra_parts.append(details)
+    if desc:
+        extra_parts.append("📝 " + html.escape(desc))
+    extra = "\n\n".join(x for x in extra_parts if x)
+    if len(extra) > 4096:
+        room = 4096 - (len(extra) - len(html.escape(desc))) - 5
+        extra = "\n\n".join(x for x in extra_parts[:-1] if x)
+        extra = (extra + "\n\n" if extra else "") + "📝 " + html.escape(_cut(desc, max(room, 200)))
+        extra = extra[:4096]
+    return caption[:1024], extra or None
 
 
 def source_for(url):
@@ -227,14 +329,19 @@ class Telegram:
             raise RuntimeError(f"Telegram {method}: {j.get('description')}")
         raise RuntimeError(f"Telegram {method}: забагато спроб")
 
-    def send_text(self, text):
-        self._call("sendMessage", {"chat_id": self.chat_id, "text": text,
-                                   "parse_mode": "HTML", "disable_web_page_preview": True})
+    def send_text(self, text, reply_to=None):
+        data = {"chat_id": self.chat_id, "text": text, "parse_mode": "HTML",
+                "disable_web_page_preview": True}
+        if reply_to:
+            data["reply_parameters"] = json.dumps({"message_id": reply_to, "allow_sending_without_reply": True})
+        return self._call("sendMessage", data)
 
     def send_item(self, item):
-        caption = build_caption(item)
+        caption, extra = build_messages(item)
         images = []
-        for u in item["photos"][:MAX_PHOTOS]:
+        for u in item["photos"]:
+            if len(images) >= MAX_PHOTOS:
+                break
             try:
                 r = S.get(u, timeout=30)
                 if r.ok and r.headers.get("content-type", "").startswith("image"):
@@ -243,21 +350,26 @@ class Telegram:
                 pass
 
         if not images:
-            self._call("sendMessage", {"chat_id": self.chat_id, "text": caption,
-                                       "parse_mode": "HTML", "disable_web_page_preview": False})
-            return
-        if len(images) == 1:
-            self._call("sendPhoto", {"chat_id": self.chat_id, "caption": caption, "parse_mode": "HTML"},
-                       files={"photo": ("0.jpg", images[0], "image/jpeg")})
-            return
-        media, files = [], {}
-        for i, img in enumerate(images):
-            m = {"type": "photo", "media": f"attach://p{i}"}
-            if i == 0:
-                m.update(caption=caption, parse_mode="HTML")
-            media.append(m)
-            files[f"p{i}"] = (f"{i}.jpg", img, "image/jpeg")
-        self._call("sendMediaGroup", {"chat_id": self.chat_id, "media": json.dumps(media)}, files=files)
+            res = self.send_text(caption)
+            first_id = res["result"]["message_id"]
+        elif len(images) == 1:
+            res = self._call("sendPhoto", {"chat_id": self.chat_id, "caption": caption, "parse_mode": "HTML"},
+                             files={"photo": ("0.jpg", images[0], "image/jpeg")})
+            first_id = res["result"]["message_id"]
+        else:
+            media, files = [], {}
+            for i, img in enumerate(images):
+                m = {"type": "photo", "media": f"attach://p{i}"}
+                if i == 0:
+                    m.update(caption=caption, parse_mode="HTML")
+                media.append(m)
+                files[f"p{i}"] = (f"{i}.jpg", img, "image/jpeg")
+            res = self._call("sendMediaGroup", {"chat_id": self.chat_id, "media": json.dumps(media)}, files=files)
+            first_id = res["result"][0]["message_id"]
+
+        if extra:
+            time.sleep(1)
+            self.send_text(extra, reply_to=first_id)
 
 
 # ---------------------------------------------------------------- main
@@ -321,7 +433,9 @@ def main():
                                 continue
                     pending.pop(it["id"], None)
                     if dry:
-                        print("---\n" + build_caption(item) + f"\n[фото: {len(item['photos'])}]")
+                        cap, extra = build_messages(item)
+                        print(f"---\n[фото: {len(item['photos'])}, підпис {len(cap)} симв.]\n{cap}"
+                              + (f"\n>>> окреме повідомлення ({len(extra)} симв.):\n{extra}" if extra else ""))
                     else:
                         tg.send_item(item)
                         time.sleep(3)
@@ -334,8 +448,12 @@ def main():
             known.update(it["id"] for it in items)
             if tg:
                 name = "DOM.RIA" if src == "domria" else "OLX"
-                tg.send_text(f"✅ Почав стежити за {name}: зараз на сторінці {len(items)} оголошень. "
-                             f"Надсилатиму лише нові.\n{html.escape(url)}")
+                try:
+                    tg.send_text(f"✅ Почав стежити за {name}: зараз на сторінці {len(items)} оголошень. "
+                                 f"Надсилатиму лише нові.\n{html.escape(url)}")
+                except Exception as e:
+                    errors += 1
+                    print(f"! Telegram: {e}")
 
         # зберігаємо в порядку: найновіші ID в кінці, обрізаємо старі
         ordered = [i for i in seen.get(key, []) if i in known]
