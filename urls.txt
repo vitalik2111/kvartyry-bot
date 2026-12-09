@@ -1,0 +1,8 @@
+# Посилання на сторінки з фільтрами — по одному в рядку.
+# Рядки, що починаються з #, ігноруються.
+
+# DOM.RIA — оренда квартир, Вінниця
+https://dom.ria.com/uk/search/?category=1&realty_type=2&operation_type=3&state_id=1&city_id=1&city_ids=1&with_newbuilds=0&polygonAreaId=0&limit=20&market=3&excludeSold=1&ch=242_239,246_244&s_id=659&type=map#map_state=28.41217_49.22582_0.0_14.7
+
+# OLX — встав сюди своє посилання з фільтрами
+# https://www.olx.ua/uk/nedvizhimost/kvartiry/dolgosrochnaya-arenda-kvartir/vinnitsa/
