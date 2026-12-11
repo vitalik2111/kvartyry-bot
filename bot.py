@@ -32,6 +32,7 @@ SEEN_FILE = ROOT / "seen.json"
 MAX_PHOTOS = 10            # Telegram дозволяє до 10 фото в альбомі
 MAX_POSTS_PER_RUN = 15     # захист від спаму, якщо раптом багато нового
 OLX_MAX_AGE_HOURS = 72     # OLX: старі оголошення, підняті в топ, не вважаємо новими
+OLX_MIN_ACCOUNT_DAYS = 30  # OLX: не надсилати від акаунтів, зареєстрованих менше місяця тому
 SEEN_LIMIT = 3000          # скільки ID пам'ятати для кожного посилання
 WAIT_INCOMPLETE_HOURS = 2  # скільки чекати, поки власник додасть фото/ціну
 
@@ -177,6 +178,25 @@ def olx_fetch(url):
     return [{"id": str(a["id"]), "_olx": a} for a in ads]
 
 
+MONTHS_UK = ["січня", "лютого", "березня", "квітня", "травня", "червня",
+             "липня", "серпня", "вересня", "жовтня", "листопада", "грудня"]
+
+
+def olx_user_since(a):
+    try:
+        return datetime.fromisoformat((a.get("user") or {}).get("created"))
+    except Exception:
+        return None
+
+
+def olx_account_ok(a):
+    """Відсіює оголошення від акаунтів, зареєстрованих менше ніж OLX_MIN_ACCOUNT_DAYS тому."""
+    since = olx_user_since(a)
+    if since is None:
+        return True
+    return datetime.now(timezone.utc) - since >= timedelta(days=OLX_MIN_ACCOUNT_DAYS)
+
+
 def olx_is_fresh(a):
     try:
         created = datetime.fromisoformat(a["createdTime"])
@@ -211,7 +231,8 @@ def olx_details(a):
             f"{floor}/{floors} поверх" if floor and floors else None,
         ]),
         "📍 " + (join_bits([loc.get("cityName"), loc.get("districtName")]) or ""),
-        "👤 Бізнес / ріелтор" if a.get("isBusiness") else "👤 Приватна особа",
+        ("👤 Бізнес / ріелтор" if a.get("isBusiness") else "👤 Приватна особа")
+        + (f" · на OLX з {MONTHS_UK[since.month - 1]} {since.year}" if (since := olx_user_since(a)) else ""),
     ]
     details = []
     for p in a.get("params", []):
@@ -421,6 +442,10 @@ def main():
                 try:
                     if src == "olx":
                         if not olx_is_fresh(it["_olx"]):
+                            known.add(it["id"])
+                            continue
+                        if not olx_account_ok(it["_olx"]):
+                            print(f"  {it['id']}: акаунт молодший за {OLX_MIN_ACCOUNT_DAYS} днів, пропускаю")
                             known.add(it["id"])
                             continue
                         item = olx_details(it["_olx"])
